@@ -142,7 +142,6 @@ enum airoha_xgpon_restart_reason {
 	AIROHA_XGPON_RESTART_ONU_ID_CONFLICT,
 	AIROHA_XGPON_RESTART_DISABLE,
 	AIROHA_XGPON_RESTART_ENABLE,
-	AIROHA_XGPON_RESTART_RX_OVERRUN,
 };
 
 /* Nonzero values of tx_resync_pending name the queued TX resync. */
@@ -307,6 +306,9 @@ struct airoha_xpon {
 	enum airoha_xgpon_onu_state onu_state;
 	/* Entering O4 sets the TO1 expiry, in jiffies, under ploam_lock. */
 	unsigned long to1_deadline;
+	/* An O5 RX MBI overrun masks INT_FIFO_ERROR until this debounce expires. */
+	unsigned long rx_overrun_deadline;
+	bool rx_overrun_pending;
 	/* link_work samples TX_BURST_CNT in O5 for the stall check. */
 	u32 tx_burst_last;
 	unsigned long tx_burst_since;
@@ -357,6 +359,8 @@ struct airoha_xpon {
 #define AIROHA_XGPON_TO1_MS 10000
 /* An O5 TX burst counter that stops for this long restarts the MAC. */
 #define AIROHA_XGPON_TX_STALL_MS 200000
+/* Confirm an O5 RX MBI FIFO overrun across this window before resetting. */
+#define AIROHA_XGPON_RX_OVERRUN_DEBOUNCE_MS 100
 
 static inline u32 airoha_xgpon_read(struct airoha_xpon *xpon, u32 reg)
 {

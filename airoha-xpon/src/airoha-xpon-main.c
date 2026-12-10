@@ -214,6 +214,9 @@ static int airoha_xpon_controller_start(void *priv)
 	atomic_set(&xpon->mac_restart_pending, 0);
 	atomic_set(&xpon->tx_resync_pending, 0);
 	atomic_set(&xpon->data_path_retry_pending, 0);
+	xpon->rx_overrun_pending = false;
+	xpon->tx_burst_sampled = false;
+	xpon->tx_burst_counted = false;
 	atomic_set(&xpon->epon.pending_events, 0);
 	atomic_set(&xpon->epon.pending_error_events, 0);
 out_unlock:
@@ -416,8 +419,6 @@ static const char *airoha_xpon_restart_reason(int reason)
 		return "Disable_Serial_Number";
 	case AIROHA_XGPON_RESTART_ENABLE:
 		return "serial number enabled";
-	case AIROHA_XGPON_RESTART_RX_OVERRUN:
-		return "RX MBI overrun";
 	default:
 		return "OLT Deactivate";
 	}
@@ -497,6 +498,9 @@ static void airoha_xpon_link_work(struct work_struct *work)
 				xpon, airoha_xpon_restart_reason(restart));
 		else if (airoha_xpon_xgpon_to1_expired(xpon))
 			airoha_xpon_xgpon_restart_mac(xpon, "TO1 expired");
+		else if (airoha_xpon_xgpon_rx_overrun_persists(xpon, &delay))
+			airoha_xpon_xgpon_restart_mac(xpon,
+			                              "RX MBI FIFO overrun");
 		else if (airoha_xpon_xgpon_tx_stalled(xpon))
 			airoha_xpon_xgpon_restart_mac(xpon, "TX burst stalled");
 		if (atomic_xchg(&xpon->data_path_retry_pending, 0))

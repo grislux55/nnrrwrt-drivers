@@ -11,6 +11,13 @@
 #include "airoha-xpon-omci.h"
 #include "airoha-xpon-xgpon.h"
 
+#define AIROHA_XGPON_FIFO_ERR_RX_MBI_MASK                 \
+	(AIROHA_XGPON_FIFO_ERR_RX_MBI_HEADER_OVERRUN |    \
+	 AIROHA_XGPON_FIFO_ERR_RX_MBI_PAYLOAD_OVERRUN)
+#define AIROHA_XGPON_FIFO_ERR_TX_FIFO_MASK                \
+	(AIROHA_XGPON_FIFO_ERR_SGL_OVERRUN |              \
+	 AIROHA_XGPON_FIFO_ERR_BURST_OVERRUN)
+
 static void airoha_xpon_xgpon_release_mac_interfaces(struct airoha_xpon *xpon)
 {
 	/* Clear MBI/MPI stop bits after SW_RST is released. */
@@ -254,6 +261,7 @@ irqreturn_t airoha_xpon_xgpon_irq(struct airoha_xpon *xpon)
 {
 	u32 enabled, events, status;
 	u32 fifo_error = 0, tx_error = 0, rx_error = 0, bwm_check = 0;
+	bool rx_overrun_debounce = false;
 
 	status = airoha_xgpon_read(xpon, AIROHA_XGPON_INT_STATUS);
 	enabled = airoha_xgpon_read(xpon, AIROHA_XGPON_INT_ENABLE);
@@ -302,23 +310,36 @@ irqreturn_t airoha_xpon_xgpon_irq(struct airoha_xpon *xpon)
 			tx_error, rx_error, bwm_check);
 
 		/*
-		 * An RX MBI overrun in O5 queues a MAC reset: a field log shows
-		 * it repeating for minutes with the data path dead. An SGL or
-		 * burst FIFO overrun in the same event leaves the MAC running.
+		 * An O5 RX MBI overrun masks INT_FIFO_ERROR and defers reset
+		 * across a short debounce window so a single transient spike
+		 * does not drop O5, while sustained backpressure still resets
+		 * the MAC. An SGL or burst FIFO overrun in the same event
+		 * leaves the MAC running.
 		 */
 		if ((events & AIROHA_XGPON_INT_FIFO_ERROR) &&
-		    READ_ONCE(xpon->onu_state) == AIROHA_XGPON_O5 &&
-		    (fifo_error &
-		     (AIROHA_XGPON_FIFO_ERR_RX_MBI_HEADER_OVERRUN |
-		      AIROHA_XGPON_FIFO_ERR_RX_MBI_PAYLOAD_OVERRUN)) &&
-		    !(fifo_error & (AIROHA_XGPON_FIFO_ERR_SGL_OVERRUN |
-		                    AIROHA_XGPON_FIFO_ERR_BURST_OVERRUN))) {
-			atomic_cmpxchg(&xpon->mac_restart_pending, 0,
-			               AIROHA_XGPON_RESTART_RX_OVERRUN);
-			/* Mask FIFO errors until link_work resets the MAC. */
-			airoha_xgpon_update_bits(xpon, AIROHA_XGPON_INT_ENABLE,
-			                         AIROHA_XGPON_INT_FIFO_ERROR,
-			                         0);
+		    (fifo_error & AIROHA_XGPON_FIFO_ERR_RX_MBI_MASK) &&
+		    !(fifo_error & AIROHA_XGPON_FIFO_ERR_TX_FIFO_MASK)) {
+			mutex_lock(&xpon->ploam_lock);
+			if (xpon->onu_state == AIROHA_XGPON_O5) {
+				airoha_xgpon_update_bits(
+					xpon, AIROHA_XGPON_INT_ENABLE,
+					AIROHA_XGPON_INT_FIFO_ERROR, 0);
+				airoha_xgpon_write(
+					xpon, AIROHA_XGPON_FIFO_ERR_STS,
+					AIROHA_XGPON_FIFO_ERR_RX_MBI_MASK);
+				airoha_xgpon_write(
+					xpon, AIROHA_XGPON_INT_STATUS,
+					AIROHA_XGPON_INT_FIFO_ERROR);
+				if (!xpon->rx_overrun_pending) {
+					xpon->rx_overrun_pending = true;
+					xpon->rx_overrun_deadline =
+						jiffies +
+						msecs_to_jiffies(
+							AIROHA_XGPON_RX_OVERRUN_DEBOUNCE_MS);
+				}
+				rx_overrun_debounce = true;
+			}
+			mutex_unlock(&xpon->ploam_lock);
 		}
 
 		if ((events & AIROHA_XGPON_INT_TX_ERROR) &&
@@ -339,6 +360,10 @@ irqreturn_t airoha_xpon_xgpon_irq(struct airoha_xpon *xpon)
 	    atomic_read(&xpon->tx_resync_pending) ||
 	    atomic_read(&xpon->data_path_retry_pending))
 		mod_delayed_work(system_wq, &xpon->link_work, 0);
+	else if (rx_overrun_debounce)
+		mod_delayed_work(
+			system_wq, &xpon->link_work,
+			msecs_to_jiffies(AIROHA_XGPON_RX_OVERRUN_DEBOUNCE_MS));
 
 	return IRQ_HANDLED;
 }
@@ -467,6 +492,9 @@ static int airoha_xpon_xgpon_start_control(struct airoha_xpon *xpon)
 	xpon->crypto.activation_keys_programmed = false;
 	xpon->crypto.generation_failed_type = 0;
 	xpon->crypto.key_exchange_error_count = 0;
+	xpon->rx_overrun_pending = false;
+	xpon->tx_burst_sampled = false;
+	xpon->tx_burst_counted = false;
 	airoha_xpon_clear_assignment(xpon);
 	airoha_xpon_clear_tconts(xpon);
 	stopped = READ_ONCE(xpon->emergency_stop);
@@ -623,6 +651,90 @@ void airoha_xpon_xgpon_counters_update(struct airoha_xpon *xpon)
 }
 
 /*
+ * Confirm an O5 RX MBI FIFO overrun after its debounce window. Sustained
+ * backpressure re-asserts FIFO_ERR_STS while INT_FIFO_ERROR is masked and
+ * triggers a MAC reset; a transient spike clears and re-enables the IRQ.
+ */
+bool airoha_xpon_xgpon_rx_overrun_persists(struct airoha_xpon *xpon,
+                                           unsigned long *delay)
+{
+	unsigned long deadline;
+	u32 fifo_error;
+	bool persist = false;
+
+	lockdep_assert_held(&xpon->state_lock);
+	if (!xpon->mac_initialized) {
+		mutex_lock(&xpon->ploam_lock);
+		xpon->rx_overrun_pending = false;
+		mutex_unlock(&xpon->ploam_lock);
+		return false;
+	}
+
+	mutex_lock(&xpon->ploam_lock);
+	if (!xpon->rx_overrun_pending)
+		goto out_unlock;
+
+	if (xpon->onu_state != AIROHA_XGPON_O5) {
+		xpon->rx_overrun_pending = false;
+		if (xpon->xgpon_irq_enabled) {
+			airoha_xgpon_write(xpon, AIROHA_XGPON_INT_STATUS,
+			                   AIROHA_XGPON_INT_FIFO_ERROR);
+			airoha_xgpon_update_bits(xpon, AIROHA_XGPON_INT_ENABLE,
+			                         AIROHA_XGPON_INT_FIFO_ERROR,
+			                         AIROHA_XGPON_INT_FIFO_ERROR);
+		}
+		goto out_unlock;
+	}
+
+	deadline = xpon->rx_overrun_deadline;
+	if (time_before(jiffies, deadline)) {
+		if (time_before(deadline, jiffies + *delay))
+			*delay = deadline - jiffies;
+		goto out_unlock;
+	}
+
+	xpon->rx_overrun_pending = false;
+	fifo_error = airoha_xgpon_read(xpon, AIROHA_XGPON_FIFO_ERR_STS);
+	if (fifo_error) {
+		WRITE_ONCE(xpon->stats.latched_fifo_error,
+		           READ_ONCE(xpon->stats.latched_fifo_error) |
+		                   fifo_error);
+		if (fifo_error & AIROHA_XGPON_FIFO_ERR_RX_MBI_HEADER_OVERRUN)
+			xpon->stats.rx_mbi_header_overrun_irq_count++;
+		if (fifo_error & AIROHA_XGPON_FIFO_ERR_RX_MBI_PAYLOAD_OVERRUN)
+			xpon->stats.rx_mbi_payload_overrun_irq_count++;
+		airoha_xgpon_write(xpon, AIROHA_XGPON_FIFO_ERR_STS, fifo_error);
+		airoha_xgpon_write(xpon, AIROHA_XGPON_INT_STATUS,
+		                   AIROHA_XGPON_INT_FIFO_ERROR);
+	}
+
+	if ((fifo_error & AIROHA_XGPON_FIFO_ERR_RX_MBI_MASK) &&
+	    !(fifo_error & AIROHA_XGPON_FIFO_ERR_TX_FIFO_MASK)) {
+		persist = true;
+		dev_warn_ratelimited(
+			xpon->dev,
+			"XG-PON RX MBI FIFO overrun persisted after %u ms (fifo=0x%08x); resetting MAC\n",
+			AIROHA_XGPON_RX_OVERRUN_DEBOUNCE_MS, fifo_error);
+	} else {
+		dev_info_ratelimited(
+			xpon->dev,
+			"XG-PON RX MBI FIFO overrun cleared after %u ms (fifo=0x%08x); keeping O5\n",
+			AIROHA_XGPON_RX_OVERRUN_DEBOUNCE_MS, fifo_error);
+		if (xpon->xgpon_irq_enabled) {
+			airoha_xgpon_write(xpon, AIROHA_XGPON_INT_STATUS,
+			                   AIROHA_XGPON_INT_FIFO_ERROR);
+			airoha_xgpon_update_bits(xpon, AIROHA_XGPON_INT_ENABLE,
+			                         AIROHA_XGPON_INT_FIFO_ERROR,
+			                         AIROHA_XGPON_INT_FIFO_ERROR);
+		}
+	}
+
+out_unlock:
+	mutex_unlock(&xpon->ploam_lock);
+	return persist;
+}
+
+/*
  * An O5 ONU bursts at every grant, so a TX burst counter that stops for
  * AIROHA_XGPON_TX_STALL_MS marks a stalled upstream path. The check arms
  * once the counter has moved between two samples of one stay in O5, which
@@ -667,6 +779,8 @@ static void airoha_xpon_xgpon_quiesce_irq(struct airoha_xpon *xpon)
 {
 	disable_irq(xpon->mac_irq);
 	airoha_xgpon_write(xpon, AIROHA_XGPON_INT_ENABLE, 0);
+	/* Flush the posted MMIO write before unmasking the interrupt line. */
+	airoha_xgpon_read(xpon, AIROHA_XGPON_INT_ENABLE);
 	xpon->xgpon_irq_enabled = false;
 	enable_irq(xpon->mac_irq);
 }
@@ -681,6 +795,9 @@ void airoha_xpon_xgpon_stop_rx(struct airoha_xpon *xpon)
 		airoha_xpon_xgpon_quiesce_irq(xpon);
 	/* This reset serves every MAC reset the quiesced IRQ thread queued. */
 	atomic_set(&xpon->mac_restart_pending, 0);
+	xpon->rx_overrun_pending = false;
+	xpon->tx_burst_sampled = false;
+	xpon->tx_burst_counted = false;
 
 	airoha_xpon_xgpon_counters_update(xpon);
 	ret = airoha_pcs_pon_stop_rx(xpon->pcs);
@@ -713,6 +830,9 @@ void airoha_xpon_xgpon_restart_mac(struct airoha_xpon *xpon, const char *reason)
 	airoha_xpon_xgpon_quiesce_irq(xpon);
 	/* This reset serves every MAC reset the quiesced IRQ thread queued. */
 	atomic_set(&xpon->mac_restart_pending, 0);
+	xpon->rx_overrun_pending = false;
+	xpon->tx_burst_sampled = false;
+	xpon->tx_burst_counted = false;
 	if (xpon->mac_initialized)
 		airoha_xpon_xgpon_stop_mac_interfaces(xpon, reason);
 	airoha_xgpon_update_bits(xpon, AIROHA_XGPON_SW_RST,

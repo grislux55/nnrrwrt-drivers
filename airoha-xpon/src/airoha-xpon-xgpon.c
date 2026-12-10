@@ -498,6 +498,8 @@ static int airoha_xpon_xgpon_start_control(struct airoha_xpon *xpon)
 	airoha_xpon_clear_assignment(xpon);
 	airoha_xpon_clear_tconts(xpon);
 	stopped = READ_ONCE(xpon->emergency_stop);
+	if (stopped)
+		airoha_xpon_program_default_ploam_ik(xpon);
 	airoha_xpon_set_onu_state(xpon, stopped ? AIROHA_XGPON_O7 :
 	                                          AIROHA_XGPON_O2_3);
 

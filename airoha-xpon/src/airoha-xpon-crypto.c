@@ -78,6 +78,7 @@ int airoha_xpon_program_activation_keys(struct airoha_xpon *xpon)
 	xpon->crypto.generation_failed_type = 0;
 	/* Rewriting both groups voids a parked OMCI-based PLOAM IK and KEK. */
 	xpon->crypto.ploam_ik_index = 0;
+	xpon->crypto.next_ploam_ik_index = 0;
 	xpon->crypto.ploam_ik_switch_pending = false;
 
 	for (i = 0; i < ARRAY_SIZE(default_msk); i++)
@@ -151,6 +152,36 @@ fail:
 	        "XG-PON activation key generation timed out: type=0x%x ret=%d; upstream remains disabled\n",
 	        xpon->crypto.generation_failed_type, ret);
 	return ret;
+}
+
+/*
+ * Program and select the ITU-T G.987.3 default broadcast PLOAM IK in group 1
+ * when the MAC restarts directly into O7, so broadcast Disable_Serial_Number
+ * messages can still pass hardware MIC verification.
+ */
+void airoha_xpon_program_default_ploam_ik(struct airoha_xpon *xpon)
+{
+	unsigned int i;
+
+	for (i = 0; i < 4; i++)
+		airoha_xgpon_write(xpon, AIROHA_XGPON_PIK1_0 + i * 4,
+		                   0x55555555);
+	airoha_xgpon_update_bits(xpon, AIROHA_XGPON_SW_SET_KIDX,
+	                         AIROHA_XGPON_SW_SET_PIK_INDEX |
+	                                 AIROHA_XGPON_SW_SET_PIK_ENABLE,
+	                         AIROHA_XGPON_SW_SET_PIK_INDEX |
+	                                 AIROHA_XGPON_SW_SET_PIK_ENABLE);
+	xpon->crypto.default_ploam_ik_programmed = true;
+	xpon->crypto.ploam_ik_index = 1;
+	xpon->crypto.next_ploam_ik_index = 0;
+	xpon->crypto.ploam_ik_switch_pending = false;
+}
+
+u8 airoha_xpon_active_ploam_ik_index(struct airoha_xpon *xpon)
+{
+	u32 key_index = airoha_xgpon_read(xpon, AIROHA_XGPON_CUR_KIDX);
+
+	return !!(key_index & AIROHA_XGPON_CUR_PIK_INDEX);
 }
 
 static void airoha_xpon_read_key_bytes(struct airoha_xpon *xpon, u32 base,
@@ -259,12 +290,12 @@ void airoha_xpon_switch_ploam_ik(struct airoha_xpon *xpon)
 	                         AIROHA_XGPON_SW_SET_PIK_INDEX |
 	                                 AIROHA_XGPON_SW_SET_PIK_ENABLE,
 	                         select);
-	xpon->crypto.ploam_ik_index = index;
+	xpon->crypto.ploam_ik_index = airoha_xpon_active_ploam_ik_index(xpon);
 	xpon->crypto.ploam_ik_switch_pending = false;
 	dev_info(
 		xpon->dev,
 		"PLOAM IK and KEK switched to group%u on Request_Registration\n",
-		index);
+		xpon->crypto.ploam_ik_index);
 }
 
 int airoha_xpon_aes_encrypt_block(struct airoha_xpon *xpon, const u8 key[16],
@@ -347,8 +378,7 @@ out:
 
 int airoha_xpon_get_active_kek(struct airoha_xpon *xpon, u8 kek[16])
 {
-	u32 key_index = airoha_xgpon_read(xpon, AIROHA_XGPON_CUR_KIDX);
-	bool pik1 = !!(key_index & AIROHA_XGPON_CUR_PIK_INDEX);
+	bool pik1 = airoha_xpon_active_ploam_ik_index(xpon);
 
 	/*
 	 * KEK and PIK share a hardware group selector for PLOAM Key_Control.

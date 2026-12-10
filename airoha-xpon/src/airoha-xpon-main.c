@@ -415,8 +415,6 @@ static const char *airoha_xpon_restart_reason(int reason)
 	switch (reason) {
 	case AIROHA_XGPON_RESTART_ONU_ID_CONFLICT:
 		return "ONU-ID reassigned";
-	case AIROHA_XGPON_RESTART_DISABLE:
-		return "Disable_Serial_Number";
 	case AIROHA_XGPON_RESTART_ENABLE:
 		return "serial number enabled";
 	default:
@@ -493,7 +491,9 @@ static void airoha_xpon_link_work(struct work_struct *work)
 	 */
 	if (!airoha_xpon_mode_is_epon(xpon->active_mode)) {
 		restart = atomic_xchg(&xpon->mac_restart_pending, 0);
-		if (restart)
+		if (restart == AIROHA_XGPON_RESTART_DISABLE)
+			airoha_xpon_enter_emergency_stop(xpon);
+		else if (restart)
 			airoha_xpon_xgpon_restart_mac(
 				xpon, airoha_xpon_restart_reason(restart));
 		else if (airoha_xpon_xgpon_to1_expired(xpon))

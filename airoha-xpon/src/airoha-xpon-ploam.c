@@ -4,6 +4,7 @@
 #include <linux/iopoll.h>
 #include <linux/jiffies.h>
 #include <linux/netdevice.h>
+#include <linux/overflow.h>
 #include <linux/random.h>
 #include <linux/unaligned.h>
 
@@ -98,6 +99,9 @@ void airoha_xpon_clear_assignment(struct airoha_xpon *xpon)
 		xpon, AIROHA_XGPON_ONU_ID,
 		AIROHA_XGPON_ONU_ID_VALID | AIROHA_XGPON_ONU_ID_MASK, 0x3ff);
 	airoha_xpon_reset_data_key_exchange(xpon);
+	xpon->crypto.ploam_ik_index = 0;
+	xpon->crypto.next_ploam_ik_index = 0;
+	xpon->crypto.ploam_ik_switch_pending = false;
 	xpon->onu_id = 0x3ff;
 	xpon->eqd = 0;
 	xpon->service_ready = false;
@@ -244,16 +248,16 @@ static int airoha_xpon_find_or_create_tcont(struct airoha_xpon *xpon,
 	return 0;
 }
 
-void airoha_xpon_clear_tconts(struct airoha_xpon *xpon)
+static void airoha_xpon_clear_tconts_locked(struct airoha_xpon *xpon)
 {
 	unsigned int i;
 	int ret;
 
+	lockdep_assert_held(&xpon->ploam_lock);
 	/*
 	 * Deactivate releases every non-default Alloc-ID; MAC reset is not known
 	 * to clear this table.
 	 */
-	mutex_lock(&xpon->ploam_lock);
 	for (i = 1; i < 32; i++) {
 		ret = airoha_xpon_set_tcont(xpon, i, 0x3ff, false);
 		if (ret) {
@@ -262,6 +266,12 @@ void airoha_xpon_clear_tconts(struct airoha_xpon *xpon)
 			break;
 		}
 	}
+}
+
+void airoha_xpon_clear_tconts(struct airoha_xpon *xpon)
+{
+	mutex_lock(&xpon->ploam_lock);
+	airoha_xpon_clear_tconts_locked(xpon);
 	mutex_unlock(&xpon->ploam_lock);
 }
 
@@ -292,6 +302,61 @@ static int airoha_xpon_set_gem(struct airoha_xpon *xpon, u16 gem_id, bool valid,
 	airoha_xgpon_write(xpon, AIROHA_XGPON_GEM_PORT_CFG, command);
 	return airoha_xpon_wait_command(xpon, AIROHA_XGPON_GEM_PORT_STS,
 	                                AIROHA_XGPON_GEM_CMD_DONE);
+}
+
+/*
+ * Enter O7 without asserting SW_RST: keep the MAC initialized, RX and PLOAMd
+ * enabled, and activation keys intact so Disable_Serial_Number(enable) can
+ * still be received and verified.
+ */
+void airoha_xpon_enter_emergency_stop(struct airoha_xpon *xpon)
+{
+	u16 onu_id;
+	unsigned int i;
+
+	lockdep_assert_held(&xpon->state_lock);
+	if (!xpon->mac_initialized || !READ_ONCE(xpon->emergency_stop))
+		return;
+
+	atomic_set(&xpon->tx_resync_pending, 0);
+	mutex_lock(&xpon->ploam_lock);
+	if (!READ_ONCE(xpon->emergency_stop)) {
+		mutex_unlock(&xpon->ploam_lock);
+		return;
+	}
+
+	xpon->rx_overrun_pending = false;
+	xpon->tx_burst_sampled = false;
+	xpon->tx_burst_counted = false;
+	airoha_xgpon_write(xpon, AIROHA_XGPON_US_PROF_VLD, 0);
+	xpon->burst_profile_programmed = false;
+	onu_id = xpon->onu_id;
+	if (xpon->pon_netdev) {
+		airoha_xpon_set_data_path_link(xpon, false);
+		airoha_eth_pon_replace_flows(xpon->pon_netdev, NULL, 0);
+	}
+	for (i = 0; i < xpon->data_path.count; i++)
+		airoha_xpon_set_gem(xpon, xpon->data_path.entries[i].gem_id,
+		                    false,
+		                    !xpon->data_path.entries[i].multicast);
+	if (onu_id != AIROHA_XGPON_BROADCAST_ID)
+		airoha_xpon_set_gem(xpon, onu_id, false, true);
+	airoha_xpon_clear_assignment(xpon);
+	airoha_xpon_clear_tconts_locked(xpon);
+	if (xpon->xgpon_irq_enabled) {
+		airoha_xgpon_write(xpon, AIROHA_XGPON_INT_STATUS,
+		                   AIROHA_XGPON_INT_FIFO_ERROR);
+		airoha_xgpon_update_bits(xpon, AIROHA_XGPON_INT_ENABLE,
+		                         AIROHA_XGPON_INT_FIFO_ERROR,
+		                         AIROHA_XGPON_INT_FIFO_ERROR);
+	}
+	airoha_xpon_set_onu_state(xpon, AIROHA_XGPON_O7);
+	xpon->lifecycle = AIROHA_XPON_PROTOCOL_ACTIVATING;
+	mutex_unlock(&xpon->ploam_lock);
+
+	dev_info(
+		xpon->dev,
+		"XG-PON MAC held in O7; data paths and Alloc-IDs cleared, RX retained\n");
 }
 
 static bool
@@ -654,7 +719,7 @@ static int airoha_xpon_send_ack(struct airoha_xpon *xpon, u8 seq,
 	 * Byte 3 names the PLOAM IK group for the MIC. Upstream PLOAM
 	 * dest/msg/seq occupy bytes 4–7; downstream uses 0–3.
 	 */
-	message[3] = xpon->crypto.ploam_ik_index;
+	message[3] = airoha_xpon_active_ploam_ik_index(xpon);
 	message[4] = xpon->onu_id >> 8;
 	message[5] = xpon->onu_id;
 	message[6] = AIROHA_XGPON_PLOAMU_ACKNOWLEDGE;
@@ -684,7 +749,6 @@ static int airoha_xpon_send_key_report(struct airoha_xpon *xpon, u8 seq,
                                        const u8 fragment[16])
 {
 	u8 message[AIROHA_XGPON_PLOAMU_BYTES] = {};
-	u32 key_index;
 	int ret;
 
 	/*
@@ -692,8 +756,7 @@ static int airoha_xpon_send_key_report(struct airoha_xpon *xpon, u8 seq,
 	 * common header at 4–7, report metadata at 8–11, and up to 32 fragment
 	 * bytes afterward. A 128-bit key or confirm digest occupies 16 bytes.
 	 */
-	key_index = airoha_xgpon_read(xpon, AIROHA_XGPON_CUR_KIDX);
-	message[3] = !!(key_index & AIROHA_XGPON_CUR_PIK_INDEX);
+	message[3] = airoha_xpon_active_ploam_ik_index(xpon);
 	message[4] = xpon->onu_id >> 8;
 	message[5] = xpon->onu_id;
 	message[6] = AIROHA_XGPON_PLOAMU_KEY_REPORT;
@@ -1013,12 +1076,14 @@ static int airoha_xpon_accept_ranging_time(struct airoha_xpon *xpon,
 	if (!directed && (absolute || !airoha_xpon_ploam_broadcast(dest)))
 		return -EINVAL;
 
-	if (absolute)
+	if (absolute) {
 		new_eqd = eqd;
-	else if (positive)
-		new_eqd = xpon->eqd + eqd;
-	else
+	} else if (positive) {
+		if (check_add_overflow(xpon->eqd, eqd, &new_eqd))
+			new_eqd = U32_MAX;
+	} else {
 		new_eqd = xpon->eqd - min(eqd, xpon->eqd);
+	}
 
 	step = new_eqd > xpon->eqd ? new_eqd - xpon->eqd : xpon->eqd - new_eqd;
 	if (airoha_xpon_is_xgspon(xpon))
@@ -1034,7 +1099,13 @@ static int airoha_xpon_accept_ranging_time(struct airoha_xpon *xpon,
 		atomic_set(&xpon->tx_resync_pending,
 		           AIROHA_XGPON_TX_RESYNC_EQD_STEP);
 
-	if (directed && eqd)
+	/*
+	 * Queue Acknowledge immediately to stay within the G.987.3 750 us
+	 * PLOAM response window; xgpon_irq() wakes link_work without delay for
+	 * large-step TX resync. A directed absolute EqD of 0 still requires an
+	 * Acknowledge, while a relative delta of 0 is a no-op.
+	 */
+	if (directed && (absolute || eqd))
 		airoha_xpon_send_ack(xpon, message[3],
 		                     AIROHA_XGPON_PLOAM_ACK_OK);
 	return 0;
@@ -1052,6 +1123,10 @@ static int airoha_xpon_accept_alloc_id(struct airoha_xpon *xpon,
 	if (xpon->onu_state != AIROHA_XGPON_O5 || dest != xpon->onu_id)
 		return -EINVAL;
 
+	if (type != 1 && type != 0xff)
+		/* An unknown Alloc-ID type gets no Acknowledge. */
+		return -EINVAL;
+
 	/* The default Alloc-ID follows the ONU-ID and needs no table entry. */
 	if (alloc_id == xpon->onu_id) {
 		airoha_xpon_send_ack(xpon, message[3],
@@ -1061,14 +1136,11 @@ static int airoha_xpon_accept_alloc_id(struct airoha_xpon *xpon,
 
 	if (type == 1) {
 		ret = airoha_xpon_find_or_create_tcont(xpon, alloc_id, &index);
-	} else if (type == 0xff) {
+	} else {
 		ret = airoha_xpon_remove_tcont(xpon, alloc_id);
 		/* Releasing an Alloc-ID that is not installed succeeds. */
 		if (ret == -ENOENT)
 			ret = 0;
-	} else {
-		/* An unknown Alloc-ID type gets no Acknowledge. */
-		return -EINVAL;
 	}
 
 	if (ret)
@@ -1084,9 +1156,10 @@ static int airoha_xpon_accept_alloc_id(struct airoha_xpon *xpon,
 }
 
 /*
- * Disable_Serial_Number closes the burst gate and enters O7 at once.
- * link_work then resets the MAC, and every later MAC reset stays in O7
- * until the OLT enables the serial number again.
+ * Disable_Serial_Number closes the burst gate, clears US_PROF_VLD, and enters
+ * O7 at once. link_work then clears data paths, GEMs, and Alloc-IDs without
+ * asserting SW_RST so activation keys stay intact to receive and verify
+ * Disable_Serial_Number(enable).
  */
 static int airoha_xpon_accept_disable_sn(struct airoha_xpon *xpon,
                                          const u8 *message)
@@ -1130,6 +1203,8 @@ static int airoha_xpon_accept_disable_sn(struct airoha_xpon *xpon,
 	if (stop) {
 		airoha_xpon_set_onu_state(xpon, AIROHA_XGPON_O7);
 		airoha_xpon_disarm_upstream(xpon, "Disable_Serial_Number");
+		airoha_xgpon_write(xpon, AIROHA_XGPON_US_PROF_VLD, 0);
+		xpon->burst_profile_programmed = false;
 		atomic_set(&xpon->mac_restart_pending,
 		           AIROHA_XGPON_RESTART_DISABLE);
 		dev_warn(
@@ -1157,10 +1232,10 @@ static int airoha_xpon_handle_ploamd(struct airoha_xpon *xpon,
 	if (!(message[AIROHA_XGPON_PLOAMD_BYTES - 1] & BIT(0)))
 		return -EBADMSG;
 
-	/* O7 listens for Disable_Serial_Number only. */
+	/* O7 listens for Disable_Serial_Number only; ignore other messages. */
 	if (xpon->onu_state == AIROHA_XGPON_O7 &&
 	    message[2] != AIROHA_XGPON_PLOAMD_DISABLE_SN)
-		return -EPERM;
+		return -EADDRNOTAVAIL;
 
 	switch (message[2]) {
 	case AIROHA_XGPON_PLOAMD_PROFILE:
@@ -1179,13 +1254,15 @@ static int airoha_xpon_handle_ploamd(struct airoha_xpon *xpon,
 		if (xpon->onu_state != AIROHA_XGPON_O5 ||
 		    dest != xpon->onu_id) {
 			ret = -EINVAL;
+		} else if (!READ_ONCE(xpon->tx_armed)) {
+			ret = 0;
 		} else {
 			/* An OMCI-based MSK takes effect for PLOAM here. */
 			airoha_xpon_switch_ploam_ik(xpon);
 			ret = airoha_xpon_send_registration(xpon, message[3]);
+			if (ret == -EACCES)
+				ret = 0;
 		}
-		if (ret == -EACCES)
-			ret = 0;
 		break;
 	case AIROHA_XGPON_PLOAMD_KEY_CONTROL:
 		ret = airoha_xpon_handle_key_control(xpon, message);
@@ -1251,14 +1328,18 @@ unsigned int airoha_xpon_drain_ploamd(struct airoha_xpon *xpon)
 		}
 
 		ret = airoha_xpon_handle_ploamd(xpon, message);
-		dev_info_ratelimited(
-			xpon->dev,
-			"PLOAMd: dest=%u, msg-id=0x%02x, seq=%u, mic=%s, result=%d\n",
-			(message[0] << 8) | message[1], message[2], message[3],
-			message[AIROHA_XGPON_PLOAMD_BYTES - 1] & BIT(0) ?
-				"valid" :
-				"invalid",
-			ret);
+		if (!(xpon->onu_state == AIROHA_XGPON_O7 &&
+		      message[2] != AIROHA_XGPON_PLOAMD_DISABLE_SN &&
+		      ret == -EADDRNOTAVAIL))
+			dev_info_ratelimited(
+				xpon->dev,
+				"PLOAMd: dest=%u, msg-id=0x%02x, seq=%u, mic=%s, result=%d\n",
+				(message[0] << 8) | message[1], message[2],
+				message[3],
+				message[AIROHA_XGPON_PLOAMD_BYTES - 1] & BIT(0) ?
+					"valid" :
+					"invalid",
+				ret);
 
 		if (fifo_status & AIROHA_XGPON_PLOAMD_FIFO_OVERRUN)
 			dev_warn_ratelimited(xpon->dev,

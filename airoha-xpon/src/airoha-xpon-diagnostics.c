@@ -548,7 +548,12 @@ static int pon_crypto_debug_show(struct seq_file *m, void *unused)
 	active = xpon->rx_active &&
 	         !airoha_xpon_mode_is_epon(xpon->active_mode);
 	seq_printf(m, "active: %d\n", active);
-	if (active)
+	if (active) {
+		u32 cur_kidx;
+
+		/* Lock order: state_lock -> ploam_lock. */
+		mutex_lock(&xpon->ploam_lock);
+		cur_kidx = airoha_xgpon_read(xpon, AIROHA_XGPON_CUR_KIDX);
 		seq_printf(m,
 		           "default_ploam_ik_programmed: %d\n"
 		           "activation_keys_programmed: %d\n"
@@ -560,10 +565,13 @@ static int pon_crypto_debug_show(struct seq_file *m, void *unused)
 		           xpon->crypto.default_ploam_ik_programmed,
 		           xpon->crypto.activation_keys_programmed,
 		           xpon->crypto.exchange_state,
-		           xpon->crypto.key_exchange_error_count,
-		           airoha_xgpon_read(xpon, AIROHA_XGPON_CUR_KIDX),
-		           xpon->crypto.ploam_ik_index,
+		           xpon->crypto.key_exchange_error_count, cur_kidx,
+		           xpon->mac_initialized ?
+		                   !!(cur_kidx & AIROHA_XGPON_CUR_PIK_INDEX) :
+		                   xpon->crypto.ploam_ik_index,
 		           xpon->crypto.ploam_ik_switch_pending);
+		mutex_unlock(&xpon->ploam_lock);
+	}
 	mutex_unlock(&xpon->state_lock);
 	return 0;
 }

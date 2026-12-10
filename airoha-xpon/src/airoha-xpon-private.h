@@ -7,7 +7,9 @@
 #include <linux/bitfield.h>
 #include <linux/if_ether.h>
 #include <linux/io.h>
+#include <linux/limits.h>
 #include <linux/list.h>
+#include <linux/minmax.h>
 #include <linux/mutex.h>
 #include <linux/pcs/pcs-airoha.h>
 #include <linux/types.h>
@@ -228,7 +230,7 @@ struct airoha_xpon_crypto_state {
 	u8 key_confirm_digest[16];
 	u8 pending_data_key_index;
 	u8 active_data_key_index;
-	/* PLOAM IK group of the Acknowledge MIC: 0 from O4 on. */
+	/* Last software-selected PLOAM IK group; live code reads CUR_KIDX. */
 	u8 ploam_ik_index;
 	/* Group holding the PLOAM IK and KEK of an installed OMCI MSK. */
 	u8 next_ploam_ik_index;
@@ -327,8 +329,10 @@ struct airoha_xpon {
 	bool tx_armed;
 	/*
 	 * Disable_Serial_Number sets and clears the emergency stop under
-	 * ploam_lock. MAC resets read it once the MAC IRQ is quiet and hold the
-	 * ONU in O7 while it is set. The flag is lost on module unload.
+	 * ploam_lock. Entering O7 keeps the MAC initialized without SW_RST so
+	 * Disable_Serial_Number(enable) can be verified; a reset during O7
+	 * reloads the default broadcast PIK and stays in O7. The flag is lost
+	 * on module unload.
 	 */
 	bool emergency_stop;
 	/* The userspace agent publishes service readiness after operator authentication. */
@@ -411,9 +415,11 @@ static inline bool airoha_xpon_is_xgspon(const struct airoha_xpon *xpon)
  */
 static inline void airoha_xpon_write_eqd(struct airoha_xpon *xpon)
 {
-	airoha_xgpon_write(xpon, AIROHA_XGPON_EQD,
-	                   airoha_xpon_is_xgspon(xpon) ? xpon->eqd << 2 :
-	                                                 xpon->eqd);
+	u32 reg_eqd = airoha_xpon_is_xgspon(xpon) ?
+	                      min_t(u32, xpon->eqd, U32_MAX >> 2) << 2 :
+	                      xpon->eqd;
+
+	airoha_xgpon_write(xpon, AIROHA_XGPON_EQD, reg_eqd);
 }
 
 static inline u32 airoha_xpon_bytes_to_u32(const u8 *bytes)
@@ -452,6 +458,7 @@ void airoha_xpon_clear_mac_errors(struct airoha_xpon *xpon);
 void airoha_xpon_disarm_upstream(struct airoha_xpon *xpon, const char *reason);
 int airoha_xpon_try_arm_upstream(struct airoha_xpon *xpon);
 void airoha_xpon_clear_assignment(struct airoha_xpon *xpon);
+void airoha_xpon_enter_emergency_stop(struct airoha_xpon *xpon);
 int airoha_xpon_configure_data_path(struct airoha_xpon *xpon, u16 alloc_id,
                                     u16 gem_id);
 int airoha_xpon_replace_data_paths(
@@ -466,8 +473,10 @@ unsigned int airoha_xpon_drain_ploamd(struct airoha_xpon *xpon);
 int airoha_xpon_crypto_init(struct airoha_xpon *xpon);
 void airoha_xpon_crypto_cleanup(void *data);
 int airoha_xpon_program_activation_keys(struct airoha_xpon *xpon);
+void airoha_xpon_program_default_ploam_ik(struct airoha_xpon *xpon);
 int airoha_xpon_install_omci_msk(struct airoha_xpon *xpon, const u8 key[16]);
 void airoha_xpon_switch_ploam_ik(struct airoha_xpon *xpon);
+u8 airoha_xpon_active_ploam_ik_index(struct airoha_xpon *xpon);
 int airoha_xpon_aes_encrypt_block(struct airoha_xpon *xpon, const u8 key[16],
                                   const u8 input[16], u8 output[16]);
 int airoha_xpon_aes_cmac_32(struct airoha_xpon *xpon, const u8 key[16],

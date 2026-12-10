@@ -1,0 +1,93 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  checks:
+    name: Host Tests & Static Checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install tools
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential shellcheck
+          ACTIONLINT_VERSION="1.7.12"
+          ACTIONLINT_SHA256="8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8"
+          curl -fsSL "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz" -o /tmp/actionlint.tar.gz
+          printf '%s  /tmp/actionlint.tar.gz\n' "$ACTIONLINT_SHA256" | sha256sum -c -
+          tar -xzf /tmp/actionlint.tar.gz -C /tmp actionlint
+          sudo install -m 0755 /tmp/actionlint /usr/local/bin/actionlint
+
+      - name: Run host C unit tests (ASan/UBSan)
+        run: make -C tests test
+
+      - name: Check git diff formatting and whitespace
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          git diff --check
+          if [ "$EVENT_NAME" = "pull_request" ] && [ -n "$PR_BASE_SHA" ]; then
+            git diff --check "${PR_BASE_SHA}..${PR_HEAD_SHA}"
+          else
+            git diff --check "$(git hash-object -t tree /dev/null)" HEAD
+          fi
+
+      - name: Verify package Makefiles
+        run: |
+          found=0
+          for mk in */Makefile; do
+            case "$mk" in
+              tests/Makefile) continue ;;
+            esac
+            found=$((found + 1))
+            grep -Eq '^PKG_NAME:=.+' "$mk" || { echo "Missing or empty PKG_NAME in $mk" >&2; exit 1; }
+            grep -Eq '^PKG_RELEASE:=[0-9]+$' "$mk" || { echo "Missing or invalid PKG_RELEASE in $mk" >&2; exit 1; }
+            echo "Verified $mk"
+          done
+          if [ "$found" -eq 0 ]; then
+            echo "No package Makefiles found" >&2
+            exit 1
+          fi
+
+      - name: Lint GitHub Actions workflows
+        run: actionlint .github/workflows/*.yml
+
+      - name: Lint shell scripts
+        run: |
+          mapfile -t scripts < <(
+            {
+              git ls-files '*.sh'
+              git ls-files -z | while IFS= read -r -d '' f; do
+                [ -f "$f" ] && [ -x "$f" ] || continue
+                if IFS= read -r first_line < "$f" && [[ "$first_line" =~ ^#![[:space:]]*/(usr/bin/env[[:space:]]+)?(ba|da|a)?sh([[:space:]]|$) ]]; then
+                  printf '%s\n' "$f"
+                fi
+              done
+            } | sort -u
+          )
+          if [ "${#scripts[@]}" -gt 0 ]; then
+            shellcheck "${scripts[@]}"
+          else
+            echo "No tracked shell scripts found"
+          fi

@@ -1182,7 +1182,7 @@ int airoha_xpon_epon_advance(struct airoha_xpon *xpon, u32 phy_events,
 {
 	bool synced = airoha_xpon_epon_pcs_synced(xpon);
 	bool full_reinit;
-	unsigned long deadline;
+	unsigned long now, deadline;
 	int ret;
 
 	if (xpon->epon.mpcp_state == AIROHA_EPON_MPCP_DENIED) {
@@ -1216,15 +1216,13 @@ int airoha_xpon_epon_advance(struct airoha_xpon *xpon, u32 phy_events,
 			phy_events);
 	}
 	xpon->lifecycle = AIROHA_XPON_WAIT_LINE_SYNC;
+	now = jiffies;
 	if (!xpon->epon.sync_loss_since)
-		xpon->epon.sync_loss_since = jiffies;
+		xpon->epon.sync_loss_since = now;
 	deadline = xpon->epon.sync_loss_since +
 	           msecs_to_jiffies(AIROHA_XPON_NO_SYNC_RECOVERY_MS);
-	if (time_before(jiffies, deadline)) {
-		if (time_before(deadline, jiffies + *delay))
-			*delay = deadline - jiffies;
+	if (airoha_xpon_debounce_remaining(now, deadline, *delay, delay))
 		return 0;
-	}
 
 	airoha_xpon_epon_stop_rx(xpon);
 	xpon->epon.recovery_count++;

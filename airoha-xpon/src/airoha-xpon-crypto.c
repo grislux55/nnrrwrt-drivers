@@ -181,7 +181,8 @@ u8 airoha_xpon_active_ploam_ik_index(struct airoha_xpon *xpon)
 {
 	u32 key_index = airoha_xgpon_read(xpon, AIROHA_XGPON_CUR_KIDX);
 
-	return !!(key_index & AIROHA_XGPON_CUR_PIK_INDEX);
+	return airoha_xpon_cur_kidx_to_pik(key_index,
+	                                   AIROHA_XGPON_CUR_PIK_INDEX);
 }
 
 static void airoha_xpon_read_key_bytes(struct airoha_xpon *xpon, u32 base,

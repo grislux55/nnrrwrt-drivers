@@ -16,6 +16,7 @@
 #include <linux/workqueue.h>
 
 #include "airoha-xpon-netlink.h"
+#include "airoha-xpon-proto.h"
 #include "airoha-xpon-regs.h"
 
 struct attribute_group;
@@ -415,11 +416,9 @@ static inline bool airoha_xpon_is_xgspon(const struct airoha_xpon *xpon)
  */
 static inline void airoha_xpon_write_eqd(struct airoha_xpon *xpon)
 {
-	u32 reg_eqd = airoha_xpon_is_xgspon(xpon) ?
-	                      min_t(u32, xpon->eqd, U32_MAX >> 2) << 2 :
-	                      xpon->eqd;
-
-	airoha_xgpon_write(xpon, AIROHA_XGPON_EQD, reg_eqd);
+	airoha_xgpon_write(xpon, AIROHA_XGPON_EQD,
+	                   airoha_xpon_eqd_to_reg(xpon->eqd,
+	                                          airoha_xpon_is_xgspon(xpon)));
 }
 
 static inline u32 airoha_xpon_bytes_to_u32(const u8 *bytes)

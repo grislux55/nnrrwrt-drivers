@@ -4,7 +4,6 @@
 #include <linux/iopoll.h>
 #include <linux/jiffies.h>
 #include <linux/netdevice.h>
-#include <linux/overflow.h>
 #include <linux/random.h>
 #include <linux/unaligned.h>
 
@@ -1076,18 +1075,8 @@ static int airoha_xpon_accept_ranging_time(struct airoha_xpon *xpon,
 	if (!directed && (absolute || !airoha_xpon_ploam_broadcast(dest)))
 		return -EINVAL;
 
-	if (absolute) {
-		new_eqd = eqd;
-	} else if (positive) {
-		if (check_add_overflow(xpon->eqd, eqd, &new_eqd))
-			new_eqd = U32_MAX;
-	} else {
-		new_eqd = xpon->eqd - min(eqd, xpon->eqd);
-	}
-
-	step = new_eqd > xpon->eqd ? new_eqd - xpon->eqd : xpon->eqd - new_eqd;
-	if (airoha_xpon_is_xgspon(xpon))
-		step <<= 2;
+	airoha_xpon_compute_eqd(xpon->eqd, eqd, absolute, positive,
+	                        airoha_xpon_is_xgspon(xpon), &new_eqd, &step);
 	xpon->eqd = new_eqd;
 	/*
 	 * A small step is written while bursts continue. A larger one is left
@@ -1105,7 +1094,7 @@ static int airoha_xpon_accept_ranging_time(struct airoha_xpon *xpon,
 	 * large-step TX resync. A directed absolute EqD of 0 still requires an
 	 * Acknowledge, while a relative delta of 0 is a no-op.
 	 */
-	if (directed && (absolute || eqd))
+	if (airoha_xpon_should_ack_ranging(directed, absolute, eqd))
 		airoha_xpon_send_ack(xpon, message[3],
 		                     AIROHA_XGPON_PLOAM_ACK_OK);
 	return 0;
@@ -1123,7 +1112,7 @@ static int airoha_xpon_accept_alloc_id(struct airoha_xpon *xpon,
 	if (xpon->onu_state != AIROHA_XGPON_O5 || dest != xpon->onu_id)
 		return -EINVAL;
 
-	if (type != 1 && type != 0xff)
+	if (!airoha_xpon_alloc_id_type_valid(type))
 		/* An unknown Alloc-ID type gets no Acknowledge. */
 		return -EINVAL;
 
@@ -1233,8 +1222,9 @@ static int airoha_xpon_handle_ploamd(struct airoha_xpon *xpon,
 		return -EBADMSG;
 
 	/* O7 listens for Disable_Serial_Number only; ignore other messages. */
-	if (xpon->onu_state == AIROHA_XGPON_O7 &&
-	    message[2] != AIROHA_XGPON_PLOAMD_DISABLE_SN)
+	if (airoha_xpon_o7_ignore_ploamd(xpon->onu_state, AIROHA_XGPON_O7,
+	                                 message[2],
+	                                 AIROHA_XGPON_PLOAMD_DISABLE_SN))
 		return -EADDRNOTAVAIL;
 
 	switch (message[2]) {
@@ -1328,8 +1318,9 @@ unsigned int airoha_xpon_drain_ploamd(struct airoha_xpon *xpon)
 		}
 
 		ret = airoha_xpon_handle_ploamd(xpon, message);
-		if (!(xpon->onu_state == AIROHA_XGPON_O7 &&
-		      message[2] != AIROHA_XGPON_PLOAMD_DISABLE_SN &&
+		if (!(airoha_xpon_o7_ignore_ploamd(
+			      xpon->onu_state, AIROHA_XGPON_O7, message[2],
+			      AIROHA_XGPON_PLOAMD_DISABLE_SN) &&
 		      ret == -EADDRNOTAVAIL))
 			dev_info_ratelimited(
 				xpon->dev,

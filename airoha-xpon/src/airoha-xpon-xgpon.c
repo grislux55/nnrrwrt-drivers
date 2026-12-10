@@ -660,7 +660,7 @@ void airoha_xpon_xgpon_counters_update(struct airoha_xpon *xpon)
 bool airoha_xpon_xgpon_rx_overrun_persists(struct airoha_xpon *xpon,
                                            unsigned long *delay)
 {
-	unsigned long deadline;
+	unsigned long now, deadline;
 	u32 fifo_error;
 	bool persist = false;
 
@@ -688,12 +688,10 @@ bool airoha_xpon_xgpon_rx_overrun_persists(struct airoha_xpon *xpon,
 		goto out_unlock;
 	}
 
+	now = jiffies;
 	deadline = xpon->rx_overrun_deadline;
-	if (time_before(jiffies, deadline)) {
-		if (time_before(deadline, jiffies + *delay))
-			*delay = deadline - jiffies;
+	if (airoha_xpon_debounce_remaining(now, deadline, *delay, delay))
 		goto out_unlock;
-	}
 
 	xpon->rx_overrun_pending = false;
 	fifo_error = airoha_xgpon_read(xpon, AIROHA_XGPON_FIFO_ERR_STS);
@@ -856,19 +854,17 @@ void airoha_xpon_xgpon_restart_mac(struct airoha_xpon *xpon, const char *reason)
 static void airoha_xpon_xgpon_recover_no_sync(struct airoha_xpon *xpon,
                                               unsigned long *delay)
 {
-	unsigned long deadline;
+	unsigned long now, deadline;
 	bool full_reinit;
 	int ret;
 
+	now = jiffies;
 	if (!xpon->no_sync_since)
-		xpon->no_sync_since = jiffies;
+		xpon->no_sync_since = now;
 	deadline = xpon->no_sync_since +
 	           msecs_to_jiffies(AIROHA_XPON_NO_SYNC_RECOVERY_MS);
-	if (time_before(jiffies, deadline)) {
-		if (time_before(deadline, jiffies + *delay))
-			*delay = deadline - jiffies;
+	if (airoha_xpon_debounce_remaining(now, deadline, *delay, delay))
 		return;
-	}
 
 	xpon->stats.no_ready_recovery_count++;
 	full_reinit = (xpon->stats.no_ready_recovery_count + 3) %
@@ -935,17 +931,16 @@ static void airoha_xpon_xgpon_advance_xgtc(struct airoha_xpon *xpon,
 	}
 
 	if (xpon->mac_initialized) {
+		unsigned long now = jiffies;
 		unsigned long deadline;
 
 		if (!xpon->no_sync_since)
-			xpon->no_sync_since = jiffies;
+			xpon->no_sync_since = now;
 		deadline = xpon->no_sync_since +
 		           msecs_to_jiffies(AIROHA_XPON_SYNC_LOSS_CONFIRM_MS);
-		if (time_before(jiffies, deadline)) {
-			if (time_before(deadline, jiffies + *delay))
-				*delay = deadline - jiffies;
+		if (airoha_xpon_debounce_remaining(now, deadline, *delay,
+		                                   delay))
 			return;
-		}
 		dev_warn_ratelimited(
 			xpon->dev,
 			"XGTC sync lost; resetting MAC epoch while retaining PHY RX\n");

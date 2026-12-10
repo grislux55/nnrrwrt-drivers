@@ -23,8 +23,11 @@ enum airoha_xpon_led_state {
 	AIROHA_XPON_LED_ON,
 };
 
+struct airoha_xpon_leds;
+
 struct airoha_xpon_led_trig {
 	struct led_trigger trig;
+	struct airoha_xpon_leds *leds;
 	bool registered;
 	enum airoha_xpon_led_state state;
 	char name[IFNAMSIZ + sizeof("-registration")];
@@ -43,9 +46,11 @@ static int airoha_xpon_led_trig_activate(struct led_classdev *led_cdev)
 	struct airoha_xpon_led_trig *t =
 		container_of(led_cdev->trigger, struct airoha_xpon_led_trig,
 		             trig);
-	enum airoha_xpon_led_state state = READ_ONCE(t->state);
+	struct airoha_xpon_leds *leds = t->leds;
 
-	switch (state) {
+	/* Lock order: led_cdev->trigger_lock -> leds->lock. */
+	mutex_lock(&leds->lock);
+	switch (t->state) {
 	case AIROHA_XPON_LED_FAST_BLINK:
 		led_blink_set_nosleep(led_cdev, AIROHA_XPON_LED_FAST_BLINK_MS,
 		                      AIROHA_XPON_LED_FAST_BLINK_MS);
@@ -55,7 +60,7 @@ static int airoha_xpon_led_trig_activate(struct led_classdev *led_cdev)
 		                      AIROHA_XPON_LED_SLOW_BLINK_MS);
 		break;
 	case AIROHA_XPON_LED_ON:
-		led_blink_set_nosleep(led_cdev, 1, 0);
+		led_set_brightness(led_cdev, led_cdev->max_brightness);
 		break;
 	case AIROHA_XPON_LED_OFF:
 	case AIROHA_XPON_LED_UNKNOWN:
@@ -63,14 +68,17 @@ static int airoha_xpon_led_trig_activate(struct led_classdev *led_cdev)
 		led_set_brightness(led_cdev, LED_OFF);
 		break;
 	}
+	mutex_unlock(&leds->lock);
 
 	return 0;
 }
 
-static void airoha_xpon_led_trig_init(struct airoha_xpon_led_trig *t,
+static void airoha_xpon_led_trig_init(struct airoha_xpon_leds *leds,
+                                      struct airoha_xpon_led_trig *t,
                                       const char *pon_name,
                                       const char *suffix)
 {
+	t->leds = leds;
 	t->state = AIROHA_XPON_LED_UNKNOWN;
 	snprintf(t->name, sizeof(t->name), "%s-%s", pon_name, suffix);
 	t->trig.name = t->name;
@@ -125,10 +133,10 @@ struct airoha_xpon_leds *airoha_xpon_leds_create(struct device *dev,
 
 	leds->dev = dev;
 	mutex_init(&leds->lock);
-	airoha_xpon_led_trig_init(&leds->registration, pon_name,
+	airoha_xpon_led_trig_init(leds, &leds->registration, pon_name,
 	                          "registration");
-	airoha_xpon_led_trig_init(&leds->los, pon_name, "los");
-	airoha_xpon_led_trig_init(&leds->online, pon_name, "online");
+	airoha_xpon_led_trig_init(leds, &leds->los, pon_name, "los");
+	airoha_xpon_led_trig_init(leds, &leds->online, pon_name, "online");
 
 	if (!leds->registration.registered && !leds->los.registered &&
 	    !leds->online.registered) {
@@ -193,6 +201,9 @@ void airoha_xpon_leds_update(struct airoha_xpon *xpon)
 		case AIROHA_XGPON_O4:
 			registration = AIROHA_XPON_LED_SLOW_BLINK;
 			break;
+		case AIROHA_XGPON_O7:
+			registration = AIROHA_XPON_LED_OFF;
+			break;
 		case AIROHA_XGPON_O1:
 		case AIROHA_XGPON_O2_3:
 		default:
@@ -203,16 +214,16 @@ void airoha_xpon_leds_update(struct airoha_xpon *xpon)
 
 	/* Keep the LED mutex outside the state_lock/ploam_lock hardware order. */
 	mutex_lock(&leds->lock);
-	if (READ_ONCE(leds->los.state) != los) {
-		WRITE_ONCE(leds->los.state, los);
+	if (leds->los.state != los) {
+		leds->los.state = los;
 		airoha_xpon_led_apply(&leds->los, los);
 	}
-	if (READ_ONCE(leds->registration.state) != registration) {
-		WRITE_ONCE(leds->registration.state, registration);
+	if (leds->registration.state != registration) {
+		leds->registration.state = registration;
 		airoha_xpon_led_apply(&leds->registration, registration);
 	}
-	if (READ_ONCE(leds->online.state) != online) {
-		WRITE_ONCE(leds->online.state, online);
+	if (leds->online.state != online) {
+		leds->online.state = online;
 		airoha_xpon_led_apply(&leds->online, online);
 	}
 	mutex_unlock(&leds->lock);

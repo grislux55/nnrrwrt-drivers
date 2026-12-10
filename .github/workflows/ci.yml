@@ -79,7 +79,7 @@ jobs:
             {
               git ls-files '*.sh'
               git ls-files -z | while IFS= read -r -d '' f; do
-                [ -f "$f" ] && [ -x "$f" ] || continue
+                if [ ! -f "$f" ] || [ ! -x "$f" ]; then continue; fi
                 if IFS= read -r first_line < "$f" && [[ "$first_line" =~ ^#![[:space:]]*/(usr/bin/env[[:space:]]+)?(ba|da|a)?sh([[:space:]]|$) ]]; then
                   printf '%s\n' "$f"
                 fi

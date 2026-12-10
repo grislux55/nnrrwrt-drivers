@@ -715,15 +715,16 @@ static int en7572_initialize_md32(struct en7572 *en)
  * cause only shows up in these runtime registers. Captures are tagged and the
  * boot sequence takes a reference the wedged state can be read against.
  */
-static void en7572_log_state(struct en7572 *en, const char *tag)
+static void en7572_log_state_locked(struct en7572 *en, const char *tag)
 {
 	u8 fw = 0, mcu_idle = 0, los = 0;
 	u16 alarm = 0, warning = 0, rssi = 0;
 	struct en7572_ddmi ddmi = {};
 	u32 txdis = 0, sys = 0;
+	bool prepared, gate;
 	int ret;
 
-	mutex_lock(&en->lock);
+	lockdep_assert_held(&en->lock);
 	ret = en7572_read(en->runtime, EN7572_FW_VERSION_REG, &fw, sizeof(fw));
 	if (!ret)
 		ret = en7572_read(en->runtime, EN7572_MCU_IDLE_REG, &mcu_idle,
@@ -744,7 +745,8 @@ static void en7572_log_state(struct en7572 *en, const char *tag)
 		ret = en7572_read_u16(en->runtime, EN7572_RSSI_ADC_REG, &rssi);
 	if (!ret)
 		ret = en7572_read_ddmi(en, &ddmi);
-	mutex_unlock(&en->lock);
+	prepared = en->prepared;
+	gate = en->tx_gate_enabled;
 
 	if (ret) {
 		dev_warn(&en->program->dev, "state[%s]: capture failed: %d\n",
@@ -756,7 +758,14 @@ static void en7572_log_state(struct en7572 *en, const char *tag)
 	         "state[%s] fw=0x%02x mcu_idle=0x%02x los=0x%02x txdis=0x%08x sys=0x%08x alarm=0x%04x warn=0x%04x rssi=0x%04x temp=0x%04x vcc=0x%04x bias=0x%04x txp=0x%04x rxp=0x%04x prepared=%u gate=%u\n",
 	         tag, fw, mcu_idle, los, txdis, sys, alarm, warning, rssi,
 	         ddmi.temperature, ddmi.voltage, ddmi.tx_bias, ddmi.tx_power,
-	         ddmi.rx_power, en->prepared, en->tx_gate_enabled);
+	         ddmi.rx_power, prepared, gate);
+}
+
+static void en7572_log_state(struct en7572 *en, const char *tag)
+{
+	mutex_lock(&en->lock);
+	en7572_log_state_locked(en, tag);
+	mutex_unlock(&en->lock);
 }
 
 /*
@@ -771,6 +780,7 @@ static bool en7572_tx_ready(struct en7572 *en)
 {
 	u32 sys = 0;
 
+	lockdep_assert_held(&en->lock);
 	if (en7572_read_u32(en->runtime, EN7572_SYSTEM_STATUS_REG, &sys))
 		return true;	/* never flap the line over a single read error */
 
@@ -802,14 +812,15 @@ static void en7572_ready_work(struct work_struct *work)
 	unsigned int delay;
 	u32 sys = 0;
 
-	if (!READ_ONCE(en->tx_gate_enabled))
-		return;
+	mutex_lock(&en->lock);
+	if (!en->tx_gate_enabled)
+		goto out_unlock;
 
 	if (en7572_read_u32(en->runtime, EN7572_SYSTEM_STATUS_REG, &sys)) {
 		/* An unreadable bus proves nothing; keep the last answer. */
 		schedule_delayed_work(&en->ready_work,
 		                      msecs_to_jiffies(EN7572_READY_POLL_MS));
-		return;
+		goto out_unlock;
 	}
 
 	ready = !!(sys & EN7572_SYS_TX_READY);
@@ -830,7 +841,11 @@ static void en7572_ready_work(struct work_struct *work)
 	else
 		delay = EN7572_READY_POLL_MS;
 
-	schedule_delayed_work(&en->ready_work, msecs_to_jiffies(delay));
+	if (en->tx_gate_enabled)
+		schedule_delayed_work(&en->ready_work, msecs_to_jiffies(delay));
+
+out_unlock:
+	mutex_unlock(&en->lock);
 }
 
 /* Dump the registers prepare() commits, to see them change behind our back. */
@@ -838,6 +853,7 @@ static void en7572_log_analog(struct en7572 *en, const char *why)
 {
 	u32 dcl = 0, loop = 0, vmon = 0;
 
+	lockdep_assert_held(&en->lock);
 	if (en7572_read_u32(en->runtime, EN7572_DCL_CTRL_2, &dcl) ||
 	    en7572_read_u32(en->runtime, EN7572_LOOP_CTRL, &loop) ||
 	    en7572_read_u32(en->runtime, EN7572_APC_ANA_VMON_SEL, &vmon))
@@ -852,15 +868,17 @@ static void en7572_sample_work(struct work_struct *work)
 {
 	struct en7572 *en = container_of(to_delayed_work(work), struct en7572,
 	                                 sample_work);
-	unsigned int shot = en->sample_shot;
+	unsigned int shot;
 
+	mutex_lock(&en->lock);
 	/* The captures follow an open gate; a closed one ends the series. */
-	if (!READ_ONCE(en->tx_gate_enabled))
-		return;
+	if (!en->tx_gate_enabled)
+		goto out_unlock;
+	shot = en->sample_shot;
 	if (shot >= ARRAY_SIZE(en7572_sample_ms))
-		return;
+		goto out_unlock;
 
-	en7572_log_state(en, en7572_sample_tag[shot]);
+	en7572_log_state_locked(en, en7572_sample_tag[shot]);
 
 	/*
 	 * The captures only report. An earlier version re-committed the
@@ -887,10 +905,14 @@ static void en7572_sample_work(struct work_struct *work)
 	}
 
 	en->sample_shot = shot + 1;
-	if (en->sample_shot < ARRAY_SIZE(en7572_sample_ms))
+	if (en->tx_gate_enabled &&
+	    en->sample_shot < ARRAY_SIZE(en7572_sample_ms))
 		schedule_delayed_work(
 			&en->sample_work,
 			msecs_to_jiffies(en7572_sample_ms[en->sample_shot]));
+
+out_unlock:
+	mutex_unlock(&en->lock);
 }
 
 /*
@@ -1028,6 +1050,7 @@ static int en7572_prepare(struct airoha_pon_frontend *frontend,
 	en->tx_gate_enabled = false;
 	WRITE_ONCE(en->tx_ready_state, false);
 	cancel_delayed_work(&en->ready_work);
+	cancel_delayed_work(&en->sample_work);
 
 	ret = en7572_update_bits(en, EN7572_BEN_CTRL, EN7572_BEN_MODE_MASK,
 	                         EN7572_BEN_MODE_OFF);
@@ -1206,8 +1229,11 @@ static int en7572_set_tx_enable(struct airoha_pon_frontend *frontend,
 	struct en7572 *en = airoha_pon_frontend_priv(frontend);
 	int ret;
 
-	if (enable && !en->prepared)
-		return -EAGAIN;
+	mutex_lock(&en->lock);
+	if (enable && !en->prepared) {
+		ret = -EAGAIN;
+		goto out_unlock;
+	}
 
 	/*
 	 * Capture the burst path while it still looks like the last burst left
@@ -1215,9 +1241,8 @@ static int en7572_set_tx_enable(struct airoha_pon_frontend *frontend,
 	 * stopped module, which is why a wedged line stayed invisible.
 	 */
 	if (!enable && en->tx_gate_enabled)
-		en7572_log_state(en, "gate-off");
+		en7572_log_state_locked(en, "gate-off");
 
-	mutex_lock(&en->lock);
 	if (enable) {
 		/* Enter burst mode before releasing the board TX_DISABLE gate. */
 		ret = en7572_update_bits(en, EN7572_BEN_CTRL,
@@ -1249,6 +1274,8 @@ static int en7572_set_tx_enable(struct airoha_pon_frontend *frontend,
 		                         EN7572_BEN_MODE_MASK,
 		                         EN7572_BEN_MODE_OFF);
 	}
+
+out_unlock:
 	mutex_unlock(&en->lock);
 
 	return ret;
@@ -1271,6 +1298,9 @@ static int en7572_unprepare(struct airoha_pon_frontend *frontend)
 	ret = en7572_update_bits(en, EN7572_BEN_CTRL, EN7572_BEN_MODE_MASK,
 	                         EN7572_BEN_MODE_OFF);
 	mutex_unlock(&en->lock);
+
+	cancel_delayed_work_sync(&en->sample_work);
+	cancel_delayed_work_sync(&en->ready_work);
 
 	return ret;
 }
@@ -1452,16 +1482,18 @@ static void en7572_remove(struct i2c_client *client)
 	struct en7572 *en = airoha_pon_frontend_priv(frontend);
 
 	airoha_pon_frontend_unregister(frontend);
-	cancel_delayed_work_sync(&en->sample_work);
-	cancel_delayed_work_sync(&en->ready_work);
 	/* Close the external TX path before the internal BEN gate. */
 	mutex_lock(&en->lock);
 	if (en->tx_disable)
 		gpiod_set_value_cansleep(en->tx_disable, 1);
+	en->tx_gate_enabled = false;
+	en->prepared = false;
+	WRITE_ONCE(en->tx_ready_state, false);
 	en7572_update_bits(en, EN7572_BEN_CTRL, EN7572_BEN_MODE_MASK,
 	                   EN7572_BEN_MODE_OFF);
-	en->tx_gate_enabled = false;
 	mutex_unlock(&en->lock);
+	cancel_delayed_work_sync(&en->sample_work);
+	cancel_delayed_work_sync(&en->ready_work);
 	i2c_set_clientdata(client, NULL);
 }
 

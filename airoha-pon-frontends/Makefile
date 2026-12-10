@@ -5,7 +5,7 @@ include $(TOPDIR)/rules.mk
 include $(INCLUDE_DIR)/kernel.mk
 
 PKG_NAME:=airoha-pon-frontends
-PKG_RELEASE:=14
+PKG_RELEASE:=15
 PKG_URL:=https://github.com/grislux55/nnrrwrt-drivers/tree/main/airoha-pon-frontends
 PKG_LICENSE:=GPL-2.0-only
 

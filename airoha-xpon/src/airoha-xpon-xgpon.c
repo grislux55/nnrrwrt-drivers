@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include <airoha-pon-frontend.h>
+#include <linux/airoha-eth.h>
 #include <linux/bitfield.h>
 #include <linux/delay.h>
 #include <linux/iopoll.h>
@@ -37,6 +38,22 @@ static void airoha_xpon_xgpon_stop_mac_interfaces(struct airoha_xpon *xpon,
 			xpon->dev,
 			"timed out stopping XG-PON MBI/MPI (%s), raw=0x%08x\n",
 			reason, value);
+}
+
+static void airoha_xpon_xgpon_terminate_mbi_rx(struct airoha_xpon *xpon,
+                                               const char *reason)
+{
+	int ret;
+
+	if (!xpon->pon_netdev)
+		return;
+
+	ret = airoha_eth_pon_mbi_rx_terminate(xpon->pon_netdev);
+	if (ret)
+		dev_warn_ratelimited(
+			xpon->dev,
+			"timed out terminating FE GDM2 MBI RX (%s): %d\n",
+			reason, ret);
 }
 
 void airoha_xpon_clear_mac_errors(struct airoha_xpon *xpon)
@@ -295,9 +312,14 @@ irqreturn_t airoha_xpon_xgpon_irq(struct airoha_xpon *xpon)
 		     (AIROHA_XGPON_FIFO_ERR_RX_MBI_HEADER_OVERRUN |
 		      AIROHA_XGPON_FIFO_ERR_RX_MBI_PAYLOAD_OVERRUN)) &&
 		    !(fifo_error & (AIROHA_XGPON_FIFO_ERR_SGL_OVERRUN |
-		                    AIROHA_XGPON_FIFO_ERR_BURST_OVERRUN)))
+		                    AIROHA_XGPON_FIFO_ERR_BURST_OVERRUN))) {
 			atomic_cmpxchg(&xpon->mac_restart_pending, 0,
 			               AIROHA_XGPON_RESTART_RX_OVERRUN);
+			/* Mask FIFO errors until link_work resets the MAC. */
+			airoha_xgpon_update_bits(xpon, AIROHA_XGPON_INT_ENABLE,
+			                         AIROHA_XGPON_INT_FIFO_ERROR,
+			                         0);
+		}
 
 		if ((events & AIROHA_XGPON_INT_TX_ERROR) &&
 		    (tx_error & AIROHA_XGPON_TX_ERR_LATE_START)) {
@@ -672,6 +694,8 @@ void airoha_xpon_xgpon_stop_rx(struct airoha_xpon *xpon)
 		airoha_xpon_xgpon_stop_mac_interfaces(xpon, "rx-deactivate");
 	airoha_xgpon_update_bits(xpon, AIROHA_XGPON_SW_RST,
 	                         AIROHA_XGPON_MAC_RESET_RELEASED, 0);
+	if (xpon->mac_initialized)
+		airoha_xpon_xgpon_terminate_mbi_rx(xpon, "rx-deactivate");
 	airoha_xpon_clear_assignment(xpon);
 	xpon->onu_state = airoha_xpon_xgpon_idle_state(xpon);
 	xpon->mac_initialized = false;
@@ -693,6 +717,8 @@ void airoha_xpon_xgpon_restart_mac(struct airoha_xpon *xpon, const char *reason)
 		airoha_xpon_xgpon_stop_mac_interfaces(xpon, reason);
 	airoha_xgpon_update_bits(xpon, AIROHA_XGPON_SW_RST,
 	                         AIROHA_XGPON_MAC_RESET_RELEASED, 0);
+	if (xpon->mac_initialized)
+		airoha_xpon_xgpon_terminate_mbi_rx(xpon, reason);
 	airoha_xpon_clear_assignment(xpon);
 	airoha_xpon_set_onu_state(xpon, airoha_xpon_xgpon_idle_state(xpon));
 	xpon->mac_initialized = false;

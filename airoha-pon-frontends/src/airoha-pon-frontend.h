@@ -8,17 +8,7 @@
 #include <linux/list.h>
 #include <linux/module.h>
 #include <linux/types.h>
-#include <linux/version.h>
-#include <linux/workqueue.h>
-
-static inline struct workqueue_struct *airoha_pon_system_wq(void)
-{
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 19, 0)
-	return system_percpu_wq;
-#else
-	return system_wq;
-#endif
-}
+#include "airoha-pon-compat.h"
 
 struct airoha_pon_frontend;
 

@@ -251,9 +251,9 @@ irqreturn_t airoha_xpon_xgpon_phy_irq(struct airoha_xpon *xpon)
 
 	if (events &
 	    (AIROHA_XGPON_PHY_INT_RX_LOS | AIROHA_XGPON_PHY_INT_RX_RDY))
-		mod_delayed_work(system_wq, &xpon->link_work, 0);
+		mod_delayed_work(airoha_pon_system_wq(), &xpon->link_work, 0);
 	else
-		queue_delayed_work(system_wq, &xpon->link_work, 0);
+		schedule_delayed_work(&xpon->link_work, 0);
 	return IRQ_HANDLED;
 }
 
@@ -347,7 +347,7 @@ irqreturn_t airoha_xpon_xgpon_irq(struct airoha_xpon *xpon)
 			xpon->stats.tx_late_error_count++;
 			atomic_set(&xpon->tx_resync_pending,
 			           AIROHA_XGPON_TX_RESYNC_LATE_START);
-			mod_delayed_work(system_wq, &xpon->link_work, 0);
+			mod_delayed_work(airoha_pon_system_wq(), &xpon->link_work, 0);
 		}
 	}
 
@@ -359,10 +359,10 @@ irqreturn_t airoha_xpon_xgpon_irq(struct airoha_xpon *xpon)
 	if (atomic_read(&xpon->mac_restart_pending) ||
 	    atomic_read(&xpon->tx_resync_pending) ||
 	    atomic_read(&xpon->data_path_retry_pending))
-		mod_delayed_work(system_wq, &xpon->link_work, 0);
+		mod_delayed_work(airoha_pon_system_wq(), &xpon->link_work, 0);
 	else if (rx_overrun_debounce)
 		mod_delayed_work(
-			system_wq, &xpon->link_work,
+			airoha_pon_system_wq(), &xpon->link_work,
 			msecs_to_jiffies(AIROHA_XGPON_RX_OVERRUN_DEBOUNCE_MS));
 
 	return IRQ_HANDLED;

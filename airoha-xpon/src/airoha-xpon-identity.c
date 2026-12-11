@@ -2,6 +2,7 @@
 
 #include <linux/ctype.h>
 #include <linux/etherdevice.h>
+#include <linux/hex.h>
 #include <linux/module.h>
 #include <linux/netdevice.h>
 #include <linux/nvmem-consumer.h>

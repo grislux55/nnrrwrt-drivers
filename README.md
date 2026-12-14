@@ -1,47 +1,26 @@
 # NNRRWrt Kernel Drivers (`nnrrwrt-drivers`)
 
-Out-of-tree Linux kernel driver feed for [NNRRWrt](https://github.com/grislux55/nnrrwrt), providing Airoha AN7581/AN7583 xPON MAC control, optical frontend SerDes/BOSA drivers, and optical transceiver firmware.
+English | [简体中文](README_zh.md)
 
-[NNRRWrt](https://github.com/grislux55/nnrrwrt) 的内核驱动软件包源，提供 Airoha AN7581/AN7583 平台的 xPON MAC 控制器、光前端 SerDes/BOSA 驱动及配套光前端微码固件（基于上游 [pbs05/openwrt-pon-drivers](https://github.com/pbs05/openwrt-pon-drivers) 维护）。
+Out-of-tree Linux kernel driver feed for [NNRRWrt](https://github.com/grislux55/nnrrwrt), providing Airoha AN7581/AN7583 xPON MAC and optical frontend drivers tracking the latest upstream Linux kernel.
 
-## Packages / 内核模块包
+## Modules & Hardware
 
-| Package / 软件包 | Source / 目录 | Purpose / 职责说明 |
-| --- | --- | --- |
-| `kmod-airoha-xpon` | `airoha-xpon/` | AN7581/AN7583 xPON MAC controller over `airoha_eth` QDMA1, Generic Netlink PLOAM/OMCI/OAM & diagnostics interfaces, and `pon0-*` LED triggers with state replay / xPON MAC 控制器、Netlink 控制与诊断接口及支持状态重放的 `pon0-*` LED 触发器 |
-| `kmod-airoha-pon-frontend` | `airoha-pon-frontends/` | Common optical frontend abstraction core (`airoha-pon-frontend-core.ko`) / 光前端公共抽象核心 |
-| `kmod-airoha-en7572` | `airoha-pon-frontends/` | Airoha EN7572 optical frontend driver and `A60993` PM/DM firmware (used on Nokia XG-040G-MD) / EN7572 光前端驱动与 `A60993` 固件（Nokia XG-040G-MD 板载方案） |
-| `kmod-airoha-paged-bosa` | `airoha-pon-frontends/` | Paged I2C BOSA driver for Semtech GN28L95 and MaxLinear UX3363 / 面向 GN28L95 与 UX3363 的分页 I2C BOSA 驱动 |
-
-## Optical frontends / 光前端
-
-| Device / 器件 | Driver / 驱动 |
+| Package | Description |
 | --- | --- |
-| EN7572 | `airoha-en7572` |
-| GN28L95 | `airoha-paged-bosa` |
-| UX3363 | `airoha-paged-bosa` |
+| `kmod-airoha-xpon` | Airoha AN7581/AN7583 xPON MAC controller driver |
+| `kmod-airoha-pon-frontend` | Common optical frontend abstraction layer |
+| `kmod-airoha-en7572` | Airoha EN7572 optical frontend driver and firmware |
+| `kmod-airoha-paged-bosa` | Paged I2C BOSA driver for Semtech GN28L95 and MaxLinear UX3363 |
 
-## Protocols / 协议
+Targets XG(S)-PON and 10G-EPON operation on supported Airoha AN7581/AN7583 optical frontends.
 
-| Mode / 模式 | Status / 状态 |
-| --- | --- |
-| GPON | ❌ |
-| XG-PON | ✅️ |
-| XGS-PON | ❓ |
-| EPON 1G/1G | ❌ |
-| 10G-EPON 10G/1G | ✅️ |
-| 10G-EPON 10G/10G | ❓ |
-
-- ✅ tested / 已测试
-- ❓ untested / 未测试
-- ❌ planned; compatible device required / 待实现，需要兼容设备
-
-## OpenWrt Feed Integration / Feed 接入方式
+## Feed Integration
 
 ```text
 src-git nnrrwrt_drivers https://github.com/grislux55/nnrrwrt-drivers.git
 ```
 
-## License & Attribution / 许可与致谢
+## License & Credits
 
-Licensed under `GPL-2.0-only`. Upstream PON MAC and optical frontend drivers by [pbs05](https://github.com/pbs05/openwrt-pon-drivers).
+Licensed under `GPL-2.0-only`. Built on upstream drivers from [pbs05/openwrt-pon-drivers](https://github.com/pbs05/openwrt-pon-drivers).
